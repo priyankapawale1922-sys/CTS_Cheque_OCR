@@ -1,0 +1,121 @@
+﻿===============================================================================
+ CTS CHEQUE OCR — BUILD PACKAGE FOR SERVICENOW
+ Prepared by the CTS Cheque OCR project team · 2026-08-23
+===============================================================================
+
+WHAT THIS IS
+------------
+A complete, working three-tier cheque verification system, plus a written
+build brief asking you to reproduce it inside ServiceNow with an AI Agent
+on top.
+
+Everything you need is in this archive. No other file is required to start.
+
+
+WHAT TO OPEN FIRST
+------------------
+  SERVICENOW-BUILD-PROMPT.md    <-- THE BRIEF. Read this in full before
+                                    designing anything. 17 sections.
+
+  SERVICENOW-BUILD-PROMPT.txt       Identical content in plain text, if you
+                                    have no Markdown viewer to hand.
+
+Everything else in this archive is the reference implementation the brief
+describes.
+
+
+THE FOUR GROUND RULES (full version in section 0 of the brief)
+--------------------------------------------------------------
+  1. The attached code IS the specification. Where the brief and the code
+     disagree, the code wins.
+
+  2. Build it as-is. Do not redesign the workflow, rename fields, merge the
+     confidence scores, or "improve" the rules in section 10. Each of those
+     rules exists because the obvious alternative was tried and was wrong.
+
+  3. If a modification is needed, we will tell you — in writing, as a
+     numbered change note. Please do not make behavioural changes on your
+     own initiative.
+
+  4. If something is unclear or looks like a defect, ask us rather than
+     deciding. Use the question format in section 15 of the brief.
+
+
+BEFORE YOU DESIGN ANYTHING: RUN IT
+-----------------------------------
+This is a required first step, not a suggestion. It takes about 30 minutes.
+Full instructions are in section 3 of the brief. In short:
+
+  Prerequisites : JDK 17 · Maven 3.9+ · Python 3.11 (NOT 3.12+) · Node 20+
+                  ~4 GB free RAM · 4+ CPU cores
+
+  1. OCR engine   cheque-ocr-sync/ocr-service    -> port 8000  (start first)
+  2. Backend      cheque-ocr-sync/backend        -> port 8080
+  3. Operator UI  CTS-Application                -> port 5173
+
+  On Windows there is a one-click launcher for steps 1 and 2. It ships as
+  cheque-ocr-sync/run.bat.txt because mail systems will not deliver .bat
+  files, even inside a ZIP. To use it, rename these two back:
+
+      cheque-ocr-sync/run.bat.txt   ->  cheque-ocr-sync/run.bat
+      cheque-ocr-sync/stop.bat.txt  ->  cheque-ocr-sync/stop.bat
+
+  They are plain text and unmodified, so you can read them first. The
+  launcher is a convenience only - the commands above do the same thing.
+
+Then seed it with one batch (section 3.4 of the brief). Point the folder
+input at the sample cheques shipped in storage/, using the ABSOLUTE path to
+wherever you extracted this archive:
+
+  curl -F "folderPath=<your-path>\cts-cheque-ocr-integrated\storage\BATCH-001"
+       http://localhost:8080/api/cheques/process
+
+Or use the submit page the backend serves at http://localhost:8080/.
+
+That takes about 25 seconds for 22 cheques once the engines are warm. The
+first run is slower, because PaddleOCR downloads its model weights then and
+needs internet access.
+
+After that, open http://localhost:5173 and the full verification screen
+works against data your own machine produced.
+
+
+WHY NO DATABASE IS INCLUDED
+----------------------------
+This package is portable by design, so it deliberately contains no database.
+
+The backend stores an ABSOLUTE file path for every cheque, because it hands
+that path to the Python OCR service over HTTP and that service opens the
+file in its own process. A pre-built database would carry the original
+laptop's paths, and every cheque image would fail to load on yours.
+
+So the database is created automatically on first start, and you fill it by
+running one batch as described above. This is explained in section 3.5 of
+the brief, along with what it means for your ServiceNow design.
+
+
+WHAT IS NOT IN THIS ARCHIVE
+----------------------------
+Build output only, which you regenerate locally:
+  backend/target/ · node_modules/ · ocr-service/venv/ · __pycache__/ · .git/
+
+Run "mvn spring-boot:run", "npm install" and "pip install -r requirements.txt"
+as described in section 3 of the brief.
+
+
+DATA PROTECTION
+---------------
+Every cheque PDF in storage/ is a synthetic specimen generated with
+ReportLab. There is no real customer data anywhere in this archive — no live
+account numbers, no real account holders, no production scans. You may use
+these freely in a development environment.
+
+
+QUESTIONS
+---------
+Use the format in section 15 of the brief. We are specifically expecting
+decisions back from you on four points: the shared-filesystem deployment
+question, stream vs poll, whether operators submit batches or only review
+them, and the authentication approach.
+
+===============================================================================

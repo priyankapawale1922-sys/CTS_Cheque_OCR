@@ -1,0 +1,12 @@
+target/
+node_modules/
+__pycache__/
+.venv/
+venv/
+.env
+*.log
+.idea/
+.vscode/
+storage/*
+data/*
+*.class

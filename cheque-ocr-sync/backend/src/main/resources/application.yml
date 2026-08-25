@@ -1,0 +1,79 @@
+server:
+  port: 8080
+  tomcat:
+    threads:
+      max: 200            # handles ~100 concurrent submitters holding a blocking
+                           # connection each — NOT the OCR concurrency bound, see below
+    # Every uploaded file counts as one "parameter" during multipart parsing,
+    # and Tomcat's default ceiling is 10000. With ocr.batch.max-cheques removed
+    # that default becomes the next invisible cap — a 30,000-file drop would be
+    # rejected by the container before it ever reached our code. -1 = no limit.
+    # (Uploads only. The folder input sends no files at all, which is why it is
+    # the better route for very large batches.)
+    max-parameter-count: -1
+
+spring:
+  application:
+    name: failed-cheque-ocr-poc
+
+  mvc:
+    async:
+      # The streaming endpoint holds one async request open for the WHOLE batch —
+      # 250 cheques at ~12s each on 4 workers is well over an hour. Spring's
+      # default is 30s, which silently killed the connection mid-stream and
+      # surfaced in the browser as "network error". -1 = never time out; the
+      # request ends when the last cheque is written.
+      request-timeout: -1
+
+  # ---------------------------------------------------------------------
+  # Thread/pool settings are NOT in this file on purpose. They live in the
+  # hand-editable ../config/ocr-config.properties, outside the source tree,
+  # so an operator can retune concurrency and restart WITHOUT a rebuild.
+  # The same file is read by the Python OCR service, so the two can't drift.
+  #
+  # Three lookups, later ones winning, so it resolves however you launch:
+  #   1. ../config/...  -> `mvn spring-boot:run` from backend/
+  #   2. ./config/...   -> java -jar from the repo root
+  #   3. $OCR_CONFIG_FILE -> explicit path, overrides both
+  # All optional: if none is found the code defaults apply (pool size 4).
+  # ---------------------------------------------------------------------
+  config:
+    import:
+      - optional:file:../config/ocr-config.properties
+      - optional:file:./config/ocr-config.properties
+      - optional:file:${OCR_CONFIG_FILE:../config/ocr-config.properties}
+
+  datasource:
+    url: jdbc:h2:file:./data/chequedb;AUTO_SERVER=TRUE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+    open-in-view: false
+
+  h2:
+    console:
+      enabled: true
+      path: /h2-console   # browse the dummy DB at http://localhost:8080/h2-console
+
+  servlet:
+    multipart:
+      max-file-size: 10MB       # per cheque PDF — a single cheque is well under this
+      # No ceiling on the COMBINED size, because there is no longer a cap on how
+      # many cheques a request may carry. Generated specimens run ~2.5 KB each,
+      # so even 100,000 of them is only ~250 MB, but a folder of real scans at
+      # 1-2 MB apiece would blow past any fixed number worth writing here.
+      max-request-size: -1
+
+ocr:
+  service:
+    base-url: ${OCR_SERVICE_URL:http://localhost:8000}
+
+logging:
+  level:
+    com.bank.checkocr: INFO
+    org.hibernate.SQL: WARN

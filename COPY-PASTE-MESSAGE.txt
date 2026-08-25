@@ -1,0 +1,86 @@
+Subject: Build request - CTS Cheque OCR verification application + AI Agent on ServiceNow
+
+
+Hi team,
+
+Attached is our complete working project: cts-cheque-ocr-integrated.zip
+
+WHAT IT IS
+We have already built and tested a cheque verification system for the CTS
+clearing workflow. It has three parts:
+
+  - A Python OCR service (PaddleOCR) that reads five fields off each cheque
+    and gives a separate confidence score for each field
+  - A Java Spring Boot backend that manages batches, stores results, and
+    exposes a REST API
+  - A React screen where a clearing operator sees the cheque image and
+    confirms the account number
+
+The zip contains the full source code, a seeded database, and 29 sample
+cheques, so it runs immediately.
+
+
+WHAT WE WANT YOU TO BUILD IN SERVICENOW
+
+  1. Tables for cheque batches and cheque records, matching our existing
+     schema
+  2. Flows that submit cheques to our OCR service and bring the results back
+  3. A verification screen where the operator sees the cheque image next to
+     the OCR-read account number and confirms it
+  4. An AI Agent that tracks the batch lifecycle, raises a task for every
+     cheque that needs review, routes it to the right team, answers
+     supervisor questions about batch status, and escalates a stalled batch
+
+
+HOW TO USE THE ATTACHED ZIP
+
+Please treat the code in the zip as the specification. We are not asking for
+a fresh design - we are asking you to reproduce this working system inside
+ServiceNow, and add the AI Agent on top of it.
+
+Start with these two files in the zip:
+
+  READ-ME-FIRST.txt            - a one-page overview
+  SERVICENOW-BUILD-PROMPT.md   - the complete brief, with the data model,
+                                 the full REST API contract, the screen
+                                 behaviour, the agent specification, and the
+                                 acceptance criteria
+
+Please run the project once before you start designing. It takes about 30
+minutes and the steps are in section 3 of the brief. It will make everything
+else much clearer.
+
+
+IMPORTANT POINTS
+
+  - Please build it as it currently works. Do not redesign the workflow,
+    rename fields, or combine the five confidence scores into one. Some of
+    our rules look unusual, but each one is there because we tried the
+    obvious alternative and it was wrong. The reasons are explained in
+    section 10 of the brief.
+
+  - If any modification is needed, we will inform you in writing. Please do
+    not make behavioural changes on your own.
+
+  - If anything is unclear or looks like a mistake, please ask us rather
+    than deciding. There is a short question format in section 15.
+
+  - One rule for the AI Agent that cannot be changed: the agent must never
+    confirm a cheque's account number by itself. Only a human operator may
+    do that. The agent can suggest, but a person must submit.
+
+  - Keep our Python OCR engine as an external service. Please do not try to
+    rebuild OCR inside ServiceNow.
+
+  - Note on the environment: the OCR service needs Python 3.11 specifically
+    (3.12 and above will not install). Full prerequisite list is in section
+    3 of the brief.
+
+  - The cheque images in the zip are computer-generated samples. There is no
+    real customer data in the package.
+
+
+We are expecting your decisions back on four points, listed in section 15 of
+the brief. Happy to walk your team through the running system if that helps.
+
+Thanks,

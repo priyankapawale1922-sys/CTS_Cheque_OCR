@@ -1,0 +1,594 @@
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;min-height:100%;overflow-x:hidden;overflow-y:auto}
+body{
+  font-family:Arial,Helvetica,sans-serif;
+  background:#f3f3f3;
+  color:#222;
+  font-size:12px;
+}
+button,input{font-family:Arial,Helvetica,sans-serif}
+
+.top-blue{
+  height:36px;
+  background:#087fc3;
+  color:#fff;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  padding:0 6px;
+  border-bottom:1px solid #0b659a;
+}
+.top-blue .title{font-size:13px}
+.logout{
+  background:#4f9bd0;
+  color:#fff;
+  border:1px solid #77b5dc;
+  padding:4px 13px;
+  cursor:pointer;
+}
+
+.info-bar{
+  height:42px;
+  background:#fff;
+  border-bottom:1px solid #bbb;
+  display:grid;
+  grid-template-columns:95px 250px 280px 1fr 145px;
+  align-items:center;
+  font-weight:bold;
+}
+.info-bar>div{padding-left:12px}
+.info-bar .blue{color:#0000aa}
+.info-bar .clearing{color:#0000aa}
+.bank-logo{
+  justify-self:end;
+  margin-right:10px;
+  display:flex;
+  align-items:center;
+}
+.bank-logo img{
+  height:26px;
+  width:auto;
+  object-fit:contain;
+  display:block;
+}
+
+/* .app is a column: top row (sidebar+workspace) then full-width messages panel */
+.app{
+  height:calc(100vh - 78px);
+  min-height:620px;
+  display:flex;
+  flex-direction:column;
+  background:#fff;
+}
+.app-top{
+  flex:1;
+  min-height:0;
+  display:grid;
+  grid-template-columns:390px 1fr;
+  overflow:hidden;
+}
+
+.sidebar{
+  border-right:1px solid #999;
+  background:#fafafa;
+  overflow:hidden;
+}
+.menu-title{
+  height:34px;
+  display:flex;
+  align-items:center;
+  padding-left:12px;
+  font-weight:bold;
+  border-bottom:1px solid #bbb;
+  background:linear-gradient(#fff,#ededed);
+}
+.fast{
+  height:50px;
+  display:flex;
+  align-items:center;
+  padding:0 14px;
+  border-bottom:1px solid #bbb;
+}
+.fast label{color:#0039a6;font-weight:bold;margin-right:8px}
+.fast input{
+  width:150px;
+  height:25px;
+  border:1px solid #bbb;
+  border-radius:2px;
+}
+.tree{
+  height:calc(100% - 84px);
+  overflow:auto;
+  padding-top:2px;
+}
+.tree-section{margin:0}
+.tree-row{
+  min-height:30px;
+  display:flex;
+  align-items:center;
+  padding:0 10px;
+  border-bottom:1px solid transparent;
+  cursor:pointer;
+}
+.tree-row .arrow{width:20px;color:#555;font-size:13px}
+.tree-row.section{
+  color:#0000a8;
+  font-weight:bold;
+  font-size:13px;
+}
+.tree-row.sub{padding-left:35px}
+.tree-row.active{
+  background:#d5d5d5;
+  color:#0039a6;
+  font-weight:bold;
+}
+.tree-row.blue{color:#0039a6;font-weight:bold}
+.tree-divider{height:1px;background:#c8c8c8;margin:2px 0}
+
+.workspace{
+  display:flex;
+  flex-direction:column;
+  min-width:0;
+  background:#fff;
+  overflow:auto;
+}
+.tab{
+  height:35px;
+  border-bottom:1px solid #aaa;
+  background:linear-gradient(#fff,#e8e8e8);
+  display:flex;
+  align-items:center;
+  padding:0 13px;
+  color:#00619c;
+  font-weight:bold;
+}
+.tab .close{margin-left:auto;font-size:18px;color:#777}
+
+.batch{
+  flex:1;
+  min-height:0;
+  padding:0 10px;
+  display:flex;
+  flex-direction:column;
+}
+.batch-head{
+  height:35px;
+  display:flex;
+  align-items:center;
+  border-bottom:1px solid #bbb;
+  font-weight:bold;
+}
+.batch-head .chevron{margin-left:auto;color:#777}
+
+.batch-main{
+  flex:1;
+  min-height:0;
+  display:grid;
+  grid-template-columns:minmax(500px,1fr) 175px 35px;
+  align-items:start;
+  gap:12px;
+  padding:0 10px 8px;
+}
+.cheque-area{
+  min-width:0;
+  display:flex;
+  flex-direction:column;
+}
+.cheque-window{
+  height:400px;
+  border:1px solid #aaa;
+  background:#fff;
+  overflow:hidden;
+  position:relative;
+  display:flex;
+  flex-direction:column;
+}
+.cheque-img-wrap{
+  flex:1;
+  min-height:0;
+  background:#e8e8e8;
+  overflow:hidden;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  padding:8px;
+}
+.cheque-img{
+  display:block;
+  max-width:100%;
+  max-height:100%;
+  width:auto;
+  height:auto;
+  object-fit:contain;
+  user-select:none;
+  -webkit-user-drag:none;
+  pointer-events:none;
+}
+
+/* Row 1: confidence + OCR extracted account number */
+.account-row{
+  min-height:57px;
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  gap:16px;
+  flex-wrap:wrap;
+  padding:8px 0;
+}
+
+/* Row 2: full account number + edit */
+.full-account-row{
+  min-height:50px;
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  gap:16px;
+  flex-wrap:wrap;
+  padding:2px 0 10px;
+  border-top:1px dashed #ddd;
+  margin-top:2px;
+}
+
+.field-group{
+  display:flex;
+  align-items:center;
+  gap:7px;
+}
+.account-row label,
+.full-account-row label{
+  font-size:14px;
+  font-weight:bold;
+  font-style:italic;
+  white-space:nowrap;
+}
+.account-row input,
+.full-account-row input{
+  width:180px;
+  height:27px;
+  border:1px solid #bbb;
+  text-align:center;
+  font-size:14px;
+  font-weight:bold;
+}
+
+/* OCR field is a read-only source value */
+#ocrAccountNumber[readonly]{
+  background:#f4f4f4;
+  color:#444;
+}
+
+/* Full Account Number: visually distinct locked vs editable state */
+#fullAccountNumber[readonly]{
+  background:#f0f0f0;
+  color:#555;
+  border-color:#ccc;
+}
+#fullAccountNumber:not([readonly]){
+  background:#fff;
+  color:#222;
+  border-color:#5aa8db;
+  box-shadow:0 0 0 2px rgba(90,168,219,.25);
+}
+
+.confidence-value{
+  display:inline-block;
+  min-width:52px;
+  padding:3px 10px;
+  border-radius:3px;
+  font-size:13px;
+  font-weight:bold;
+  text-align:center;
+  border:1px solid transparent;
+}
+.confidence-value.high{
+  color:#0a7d2c;
+  background:#e6f6ea;
+  border-color:#b6e3c2;
+}
+.confidence-value.medium{
+  color:#a06400;
+  background:#fff3d6;
+  border-color:#f0d69b;
+}
+.confidence-value.low{
+  color:#c21f1f;
+  background:#fde8e8;
+  border-color:#f3b9b9;
+}
+
+.copy-btn{
+  display:flex;
+  align-items:center;
+  gap:5px;
+  height:27px;
+  padding:0 12px;
+  border:1px solid #77b5dc;
+  border-radius:3px;
+  background:linear-gradient(#5aa8db,#3e8fc4);
+  color:#fff;
+  font-size:13px;
+  font-weight:bold;
+  cursor:pointer;
+}
+.copy-btn:hover{
+  background:linear-gradient(#4f9bd0,#357fac);
+}
+.copy-btn:active{
+  background:#2f7096;
+}
+.copy-btn.copied{
+  background:#0a7d2c;
+  border-color:#0a7d2c;
+}
+.copy-icon{
+  font-size:14px;
+  line-height:1;
+}
+
+.upload-btn{
+  display:flex;
+  align-items:center;
+  gap:5px;
+  height:27px;
+  padding:0 12px;
+  border:1px solid #9fc98a;
+  border-radius:3px;
+  background:linear-gradient(#7cc25e,#5da83e);
+  color:#fff;
+  font-size:13px;
+  font-weight:bold;
+  cursor:pointer;
+  margin-left:auto;
+}
+.upload-btn:hover{
+  background:linear-gradient(#71b854,#519336);
+}
+.upload-btn:active{
+  background:#457c2c;
+}
+.upload-icon{
+  font-size:14px;
+  line-height:1;
+}
+
+/* Edit button for Full Account Number */
+.edit-btn{
+  display:flex;
+  align-items:center;
+  gap:5px;
+  height:27px;
+  padding:0 12px;
+  border:1px solid #e0b25c;
+  border-radius:3px;
+  background:linear-gradient(#f5b942,#e0972a);
+  color:#fff;
+  font-size:13px;
+  font-weight:bold;
+  cursor:pointer;
+}
+.edit-btn:hover{
+  background:linear-gradient(#eeae3a,#d18a1f);
+}
+.edit-btn:active{
+  background:#b97a17;
+}
+.edit-btn.editing{
+  background:#0a7d2c;
+  border-color:#0a7d2c;
+}
+.edit-icon{
+  font-size:14px;
+  line-height:1;
+}
+
+/* Submit button for Full Account Number */
+.submit-btn{
+  display:flex;
+  align-items:center;
+  gap:5px;
+  height:27px;
+  padding:0 14px;
+  border:1px solid #4f8fd6;
+  border-radius:3px;
+  background:linear-gradient(#3f7fd0,#2c66b3);
+  color:#fff;
+  font-size:13px;
+  font-weight:bold;
+  cursor:pointer;
+}
+.submit-btn:hover{
+  background:linear-gradient(#3672bd,#2559a0);
+}
+.submit-btn:active{
+  background:#1f4c8c;
+}
+.submit-btn:disabled{
+  background:#c9c9c9;
+  border-color:#bbb;
+  color:#888;
+  cursor:not-allowed;
+}
+.submit-btn.submitted{
+  background:#0a7d2c;
+  border-color:#0a7d2c;
+}
+
+.batch-stats{
+  padding-top:2px;
+  text-align:center;
+  font-size:13px;
+}
+.stat{
+  margin-bottom:12px;
+}
+.stat .label{font-weight:bold}
+.stat .value{margin-top:4px}
+.stat .red{color:#e1261c}
+.stat .blue{color:#0055a5}
+.side-tools{
+  width:27px;
+  display:flex;
+  flex-direction:column;
+  gap:4px;
+  justify-self:center;
+}
+.tool{
+  width:27px;
+  height:28px;
+  border:1px solid #777;
+  background:linear-gradient(#fff,#e5e5e5);
+  border-radius:3px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  font-size:15px;
+  font-weight:bold;
+}
+.tool.black{background:#111;color:#fff}
+
+/* Messages panel: full-width sibling below .app-top */
+.messages{
+  flex-shrink:0;
+  height:170px;
+  border-top:4px solid #aaa;
+  background:#fff;
+}
+.msg-head{
+  height:38px;
+  display:grid;
+  grid-template-columns:1fr 165px 160px;
+  align-items:center;
+  border-bottom:1px solid #ccc;
+  background:linear-gradient(#fff,#f1f1f1);
+  font-weight:bold;
+  color:#0000aa;
+  text-align:center;
+}
+.msg-row{
+  height:42px;
+  display:grid;
+  grid-template-columns:1fr 165px 160px;
+  align-items:center;
+  border-bottom:1px solid #ddd;
+  text-align:center;
+}
+.msg-row .message{text-align:left;padding-left:30px;font-weight:bold}
+.msg-row .from,.msg-row .time{font-weight:normal}
+
+.watermark{
+  position:fixed;
+  inset:0;
+  pointer-events:none;
+  z-index:20;
+  opacity:.055;
+  color:#555;
+  font-size:18px;
+  font-weight:bold;
+  transform:rotate(-20deg);
+  display:flex;
+  justify-content:space-around;
+  align-items:center;
+}
+.watermark span{margin:90px 0}
+
+/* Breadcrumb trail inside the tab bar (Batches list / PDF list steps) */
+.crumb-link{
+  color:#00619c;
+  text-decoration:underline;
+  cursor:pointer;
+}
+.crumb-link:hover{color:#003f6b}
+.crumb-sep{
+  margin:0 8px;
+  color:#888;
+  font-weight:normal;
+}
+
+/* Batch list — grid of batch cards shown after "Full A/C No Data Entry" */
+.batch-list-grid{
+  flex:1;
+  min-height:0;
+  overflow:auto;
+  display:grid;
+  grid-template-columns:repeat(auto-fill,minmax(240px,1fr));
+  gap:14px;
+  padding:14px 10px;
+  align-content:start;
+}
+.batch-card{
+  border:1px solid #aaa;
+  border-radius:4px;
+  background:linear-gradient(#fff,#f7f7f7);
+  padding:12px 14px;
+  cursor:pointer;
+}
+.batch-card:hover{
+  border-color:#5aa8db;
+  background:linear-gradient(#fff,#eef6fc);
+  box-shadow:0 0 0 2px rgba(90,168,219,.2);
+}
+.batch-card-top{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  border-bottom:1px solid #ddd;
+  padding-bottom:8px;
+  margin-bottom:10px;
+}
+.batch-card-icon{font-size:18px}
+.batch-card-title{
+  font-size:14px;
+  font-weight:bold;
+  color:#0039a6;
+}
+.batch-card-stats{
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:8px 10px;
+  text-align:left;
+}
+.batch-card-stats .stat{margin-bottom:0}
+.batch-card-stats .label{font-size:11px;font-weight:bold;color:#555}
+.batch-card-stats .value{margin-top:2px;font-size:12px}
+.batch-card-open{
+  margin-top:12px;
+  text-align:right;
+  color:#00619c;
+  font-weight:bold;
+  font-size:12px;
+}
+
+/* PDF list — table of cheque files inside a batch */
+.pdf-table{
+  flex:1;
+  min-height:0;
+  overflow:auto;
+  padding:10px;
+}
+.pdf-row{
+  display:grid;
+  grid-template-columns:80px 1.4fr 1.1fr .8fr 1.1fr .8fr .8fr;
+  gap:8px;
+  align-items:center;
+  padding:9px 10px;
+  border-bottom:1px solid #e2e2e2;
+  font-size:12px;
+}
+.pdf-head{
+  position:sticky;
+  top:0;
+  background:linear-gradient(#fff,#f1f1f1);
+  color:#0000aa;
+  font-weight:bold;
+  border-bottom:1px solid #ccc;
+  z-index:1;
+}
+.pdf-body .pdf-row{cursor:pointer}
+.pdf-body .pdf-row:hover{background:#eef6fc}
+.pdf-filename{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+@media(max-width:1000px){
+  .app-top{grid-template-columns:300px 1fr}
+  .info-bar{grid-template-columns:80px 180px 220px 1fr 120px}
+  .batch-main{grid-template-columns:1fr 150px 32px}
+}
