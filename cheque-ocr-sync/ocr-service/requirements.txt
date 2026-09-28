@@ -1,4 +1,8 @@
 fastapi==0.111.0
+# Pinned deliberately: fastapi 0.111 only requires pydantic<3.0.0, so an
+# unpinned install pulls whatever 2.x is newest and can break the request/
+# response models in main.py. 2.13.4 is the version this service is tested on.
+pydantic==2.13.4
 uvicorn[standard]==0.30.1
 python-multipart==0.0.9
 paddlepaddle==2.6.2

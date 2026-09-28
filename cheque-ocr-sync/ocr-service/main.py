@@ -1,127 +1,227 @@
 """
-main.py
--------
-Internal OCR microservice, called only by the Java backend (never directly
-by end users). Two endpoints, deliberately split by cost:
+CTS Cheque OCR - FastAPI Service
+--------------------------------
 
-  POST /pool/ensure      — grow the worker-process pool to the size a batch needs
-  POST /pdf/page-count   — instant, no rendering
-  POST /ocr/page         — renders + OCRs exactly one page; this is what
-                            the Java bounded worker pool calls N-at-a-time
+The OCR service accepts cheque files in two ways:
 
-Cheques may arrive as PDFs or as images (.png .jpg .jpeg .tif .tiff .bmp).
-Both go through the same two endpoints — see app/pdf_utils.py, which is
-where the format difference begins and ends.
+1. Local filesystem path
+2. Base64 file content
 
-Both take a LOCAL FILE PATH, not a re-uploaded file — Java saves each cheque
-PDF once to disk and both services read from that same path (they're assumed
-to run on the same machine for this POC). See README if you ever need to
-split these across different machines — you'd switch this to accept uploaded
-bytes per call instead of a shared path.
+ServiceNow MUST use Base64.
 
-Run with:  uvicorn main:app --host 0.0.0.0 --port 8000
+ServiceNow cannot give this Python service a valid local filesystem path,
+because ServiceNow and the OCR server are separate machines/processes.
 
-CONCURRENCY IS CHOSEN PER BATCH, IN THE UI. The user sets "parallel files",
-the Java backend bounds its worker pool to that number and calls
-/pool/ensure with it, and the worker-process pool here grows to match — so
-the two halves apply the same bound without a restart.
+ServiceNow flow:
 
-Each worker is a separate PROCESS holding one PaddleOCR engine. It has to
-be a process: PaddleOCR does not release Python's GIL, so N engines called
-from N threads in one process take turns rather than running at once. See
-app/process_pool.py for the measurements.
-
-    <repo>/config/ocr-config.properties
-        ocr.worker.pool-size       the value the UI starts pre-filled with
-        ocr.worker.max-pool-size   the ceiling the UI can never exceed
-
-Both services read that same file, so the starting point and the ceiling
-can never drift apart. Changing the CEILING still needs a restart — it
-guards this machine's RAM, so it is deliberately not settable from a
-browser.
-
-Every extracted field is returned with its OWN confidence. Nothing is
-averaged into a single blended score.
+    Browser
+       |
+       | JSON + Base64
+       v
+    ServiceNow
+       |
+       | sys_attachment
+       v
+    ServiceNow Base64
+       |
+       | JSON + Base64
+       v
+    POST /ocr/page
+       |
+       v
+    temporary local file
+       |
+       v
+    PaddleOCR
+       |
+       v
+    JSON OCR result
 """
-import os
 
-# Must happen before anything pulls in paddle. These moved to
-# app/native_libs.py because each OCR worker is now its own PROCESS, and a
-# spawned child never runs this file — it has to add the same directories
-# for itself. See app/process_pool.py.
+import os
+import io
+import base64
+import binascii
+import tempfile
+import logging
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Native libraries MUST be configured before importing anything that loads
+# Paddle/PaddleOCR.
+# ---------------------------------------------------------------------------
+
 from app.native_libs import add_dll_directories
 
 DLL_DIRS = add_dll_directories()
 
-import logging
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 
 
-def _configure_logging(force: bool = False) -> None:
-    """
-    uvicorn installs its own logging config AFTER this module is imported,
-    which drops the root handler and silences our loggers. Calling this again
-    from the startup event with force=True puts ours back — otherwise the
-    worker banner and "Worker pool ready" never reach the console, and
-    those are exactly the lines you need to confirm your config took effect.
-    """
-    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, force=force)
+def configure_logging(force: bool = False) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format=LOG_FORMAT,
+        force=force,
+    )
 
 
-_configure_logging()
+configure_logging()
+
 logger = logging.getLogger("ocr-service")
 
-# Config is read, and the native-thread caps applied, BEFORE anything that
-# pulls in paddle — those settings only take effect pre-import.
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
 from app.config import apply_native_thread_limits, load_config
 
 CONFIG = load_config()
+
 NATIVE_THREADS = apply_native_thread_limits(CONFIG)
+
 POOL_SIZE, POOL_SIZE_ORIGIN = CONFIG.resolve_pool_size()
+
 MAX_POOL_SIZE = CONFIG.max_pool_size
 
-import io
+# ---------------------------------------------------------------------------
+# FastAPI
+# ---------------------------------------------------------------------------
 
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 
-# Rendering, preprocessing and extraction now happen INSIDE the worker
-# process (app/ocr_worker.py) rather than here — sending a rendered 2800px
-# page across the process boundary would cost more than the OCR saves. This
-# module is left holding only the cheap, no-paddle work: counting pages.
-#
-# render_page is the one exception, added for the CTS viewer. It is a
-# rasterize-and-return with no paddle involved, so it stays here and runs
-# inline rather than consuming a worker process a live batch is waiting on.
-from app.pdf_utils import IMAGE_EXTENSIONS, page_count, render_page
+from app.pdf_utils import (
+    IMAGE_EXTENSIONS,
+    page_count,
+    render_page,
+)
+
 from app.process_pool import get_pool
 
-app = FastAPI(title="Cheque OCR Engine (PaddleOCR) — internal", version="3.0.0")
+
+app = FastAPI(
+    title="CTS Cheque OCR",
+    version="4.0.0",
+)
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+SUPPORTED_EXTENSIONS = {
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".tif",
+    ".tiff",
+    ".bmp",
+}
+
+MAX_BASE64_CHARS = 50 * 1024 * 1024
+
+# ---------------------------------------------------------------------------
+# Folder ingest config
+# ---------------------------------------------------------------------------
+
+import shutil
+
+BATCH_ROOT = os.environ.get(
+    "BATCH_ROOT",
+    "/batch",
+)
+
+PROCESSED_DIR = "processed"
+
+MAX_CHUNK = 25
+
+_CONTENT_TYPES = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".bmp": "image/bmp",
+}
 
 
-@app.on_event("startup")
-def warm_up_pool():
-    # Created at startup, not on first request — so the first real request
-    # isn't the one paying the (slow) model-loading cost.
-    _configure_logging(force=True)
-    logger.info("=" * 60)
-    logger.info(f" OCR worker PROCESSES (1 engine each): {POOL_SIZE}")
-    logger.info(f" Source: {POOL_SIZE_ORIGIN}")
-    logger.info(f" Native threads per engine: "
-                f"{NATIVE_THREADS if NATIVE_THREADS is not None else 'auto (uncapped)'}")
-    logger.info(f" Ceiling the UI may request: {MAX_POOL_SIZE} process(es)")
-    logger.info(f" This is the STARTING size — each batch asks for the number")
-    logger.info(f" chosen in the UI, and the pool grows to it (never past the")
-    logger.info(f" ceiling above).")
-    logger.info(f" Workers are PROCESSES, not threads: PaddleOCR does not")
-    logger.info(f" release the GIL, so threads in one process take turns.")
-    logger.info("=" * 60)
-    get_pool(POOL_SIZE, MAX_POOL_SIZE)
+def _batch_dir(batch_id: str) -> str:
+    """
+    Resolve a batch folder, rejecting path traversal.
+    """
 
+    if (
+        not batch_id
+        or "/" in batch_id
+        or "\\" in batch_id
+        or ".." in batch_id
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid batchId",
+        )
+
+    return os.path.join(
+        BATCH_ROOT,
+        batch_id,
+    )
+
+
+def _processed_dir(folder: str) -> str:
+    target = os.path.join(
+        folder,
+        PROCESSED_DIR,
+    )
+
+    os.makedirs(
+        target,
+        exist_ok=True,
+    )
+
+    return target
+
+
+def _is_supported(name: str) -> bool:
+    return (
+        Path(name).suffix.lower()
+        in SUPPORTED_EXTENSIONS
+    )
+
+
+class BatchFileRequest(BaseModel):
+    filename: str
+
+
+class BatchChunkRequest(BaseModel):
+    files: list[str]
+
+
+# ---------------------------------------------------------------------------
+# Request models
+# ---------------------------------------------------------------------------
 
 class PageCountRequest(BaseModel):
-    pdfPath: str
+    """
+    PDF/image page-count request.
+
+    pdfPath is OPTIONAL.
+
+    ServiceNow should leave pdfPath empty and provide fileContentBase64.
+    """
+
+    pdfPath: str | None = None
+
+    fileName: str | None = None
+
+    contentType: str | None = None
+
+    fileContentBase64: str | None = None
 
 
 class PageCountResponse(BaseModel):
@@ -129,25 +229,62 @@ class PageCountResponse(BaseModel):
 
 
 class RenderPageRequest(BaseModel):
-    pdfPath: str
-    pageNumber: int = 1  # 1-indexed
-    # Same default the OCR path renders at, so the operator is looking at the
-    # same pixels the engine read. Bounded here as well as on the Java side —
-    # this service has to be safe even if something else calls it.
-    scale: float = Field(default=2.5, ge=0.5, le=6.0)
+    """
+    Render one page.
+
+    ServiceNow sends Base64.
+    """
+
+    pdfPath: str | None = None
+
+    fileName: str | None = None
+
+    contentType: str | None = None
+
+    pageNumber: int = Field(
+        default=1,
+        ge=1,
+    )
+
+    scale: float = Field(
+        default=2.5,
+        ge=0.5,
+        le=6.0,
+    )
+
+    fileContentBase64: str | None = None
 
 
 class OcrPageRequest(BaseModel):
-    pdfPath: str
-    pageNumber: int  # 1-indexed
+    """
+    OCR one page.
+
+    The file can come from:
+
+        pdfPath
+
+    OR:
+
+        fileContentBase64
+
+    ServiceNow MUST use fileContentBase64.
+    """
+
+    pdfPath: str | None = None
+
+    fileName: str | None = None
+
+    contentType: str | None = None
+
+    pageNumber: int = Field(
+        default=1,
+        ge=1,
+    )
+
+    fileContentBase64: str | None = None
 
 
 class OcrPageResponse(BaseModel):
-    """
-    One field, one confidence — five independent pairs. A strong account
-    number must never prop up a weak name (or vice versa) by being averaged
-    into one number that hides both facts.
-    """
     pageNumber: int
 
     accountNumber: str | None
@@ -166,144 +303,1107 @@ class OcrPageResponse(BaseModel):
     amountInFiguresConfidencePercent: float
 
     needsReview: bool
+
     reviewReasons: list[str]
+
     rawTextLines: list[str]
+
     ocrDurationMs: int
 
 
-def _pct(value: float | None) -> float:
-    """
-    Confidence as 0-100, taken from PaddleOCR's CHARACTER recognition score for
-    the line the field was read from. It reflects how clearly the text was read,
-    so it moves with image quality — unlike the old fixed rule-score ladder,
-    which returned the same number for a crisp scan and a blurry one.
-
-    0.0 when the field wasn't found at all (nothing was recognised to score).
-    """
-    return 0.0 if value is None else round(value * 100, 1)
-
-
 class EnsurePoolRequest(BaseModel):
-    size: int
+    size: int = Field(
+        default=1,
+        ge=1,
+    )
 
 
 class EnsurePoolResponse(BaseModel):
     requested: int
-    poolSize: int      # worker processes that exist now == the real concurrency bound
+    poolSize: int
     maxPoolSize: int
 
 
-@app.post("/pool/ensure", response_model=EnsurePoolResponse)
-def ensure_pool(req: EnsurePoolRequest):
+# ---------------------------------------------------------------------------
+# Base64 helpers
+# ---------------------------------------------------------------------------
+
+def clean_base64(value: str | None) -> str:
     """
-    Called by the Java backend at the START of a batch, carrying the number
-    the user picked in the UI. Starts any worker processes still missing so the model
-    load is paid here rather than by the first cheque of the batch.
+    Accept:
 
-    Asking for more than the ceiling is not an error — it is clamped, and the
-    response says what was actually granted, which is what the backend then
-    bounds its own thread pool to. That keeps the two sides in step without
-    either needing to re-read the config file mid-run.
+        JVBERi0x...
+    
+    or:
+
+        data:application/pdf;base64,JVBERi0x...
+
+    and return only the raw Base64.
     """
-    pool = get_pool(POOL_SIZE, MAX_POOL_SIZE)
-    granted = pool.ensure(req.size)
-    if granted < req.size:
-        logger.info(f"Batch asked for {req.size} worker(s); ceiling is {MAX_POOL_SIZE} — running with {granted}")
-    return EnsurePoolResponse(requested=req.size, poolSize=granted, maxPoolSize=MAX_POOL_SIZE)
+
+    if value is None:
+        return ""
+
+    result = str(value).strip()
+
+    if not result:
+        return ""
+
+    # Data URI support.
+    marker = "base64,"
+
+    if marker in result:
+        result = result.split(marker, 1)[1]
+
+    # Remove whitespace/newlines.
+    result = "".join(result.split())
+
+    return result
 
 
-@app.post("/pdf/page-count", response_model=PageCountResponse)
-def get_page_count(req: PageCountRequest):
-    if not os.path.exists(req.pdfPath):
-        raise HTTPException(status_code=400, detail=f"File not found: {req.pdfPath}")
-    try:
-        count = page_count(req.pdfPath)
-        return PageCountResponse(pageCount=count)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to read document: {e}")
-
-
-@app.post("/render/page")
-def render_page_endpoint(req: RenderPageRequest):
+def decode_base64_file(
+    file_base64: str,
+    file_name: str | None,
+) -> tuple[str, int]:
     """
-    Rasterize ONE page/frame to PNG, for display in the CTS cheque viewer.
+    Decode Base64 into a temporary file.
 
-    No OCR runs here and no worker process is taken. Rendering is cheap and
-    stateless, so it runs inline on the FastAPI thread — a viewer refresh must
-    never slow down a batch that is mid-flight.
+    Returns:
+
+        (temporary_path, byte_count)
     """
-    if not os.path.exists(req.pdfPath):
-        raise HTTPException(status_code=400, detail=f"File not found: {req.pdfPath}")
 
-    try:
-        image = render_page(req.pdfPath, req.pageNumber, scale=req.scale)
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG")
-        return Response(content=buffer.getvalue(), media_type="image/png")
-    except ValueError as e:
-        # Page out of range — the caller's mistake, not a server fault.
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        logger.exception(f"Render failed for page {req.pageNumber} of {req.pdfPath}")
-        raise HTTPException(status_code=500, detail=f"Render failed: {e}")
+    cleaned = clean_base64(file_base64)
 
-
-@app.post("/ocr/page", response_model=OcrPageResponse)
-def ocr_page(req: OcrPageRequest):
-    if not os.path.exists(req.pdfPath):
-        raise HTTPException(status_code=400, detail=f"File not found: {req.pdfPath}")
-
-    try:
-        # The whole job — render, preprocess, OCR, extract — happens in one
-        # hop into a worker process. Only the path goes in and a small dict of
-        # fields comes back, so nothing large is ever pickled.
-        pool = get_pool(POOL_SIZE, MAX_POOL_SIZE)
-        fields = pool.run_page(req.pdfPath, req.pageNumber)
-
-        return OcrPageResponse(
-            pageNumber=req.pageNumber,
-            accountNumber=fields["accountNumber"],
-            accountNumberConfidencePercent=_pct(fields["accountNumberOcrConf"]),
-            accountHolderName=fields["accountHolderName"],
-            accountHolderConfidencePercent=_pct(fields["accountHolderOcrConf"]),
-            chequeDate=fields["chequeDate"],
-            chequeDateConfidencePercent=_pct(fields["chequeDateOcrConf"]),
-            amountInWords=fields["amountInWords"],
-            amountInWordsConfidencePercent=_pct(fields["amountInWordsOcrConf"]),
-            amountInFigures=fields["amountInFigures"],
-            amountInFiguresConfidencePercent=_pct(fields["amountInFiguresOcrConf"]),
-            needsReview=fields["needsReview"],
-            reviewReasons=fields["reviewReasons"],
-            rawTextLines=fields["rawTextLines"],
-            ocrDurationMs=fields["ocrDurationMs"],
+    if not cleaned:
+        raise HTTPException(
+            status_code=400,
+            detail="No file supplied. Provide fileContentBase64.",
         )
-    except Exception as e:
-        logger.exception(f"OCR failed for page {req.pageNumber} of {req.pdfPath}")
-        raise HTTPException(status_code=500, detail=f"OCR failed: {e}")
+
+    if len(cleaned) > MAX_BASE64_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                "Base64 payload is too large. "
+                f"Maximum supported Base64 size is {MAX_BASE64_CHARS} characters."
+            ),
+        )
+
+    # Base64 strings must have a valid length.
+    if len(cleaned) % 4 != 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Base64: length is not divisible by 4.",
+        )
+
+    try:
+        raw_bytes = base64.b64decode(
+            cleaned,
+            validate=True,
+        )
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid Base64 file content: {exc}",
+        )
+
+    if not raw_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail="Decoded file is empty.",
+        )
+
+    # Determine extension from filename.
+    suffix = ".pdf"
+
+    if file_name:
+        candidate = Path(file_name).suffix.lower()
+
+        if candidate in SUPPORTED_EXTENSIONS:
+            suffix = candidate
+
+    temp = tempfile.NamedTemporaryFile(
+        mode="wb",
+        suffix=suffix,
+        delete=False,
+    )
+
+    try:
+        temp.write(raw_bytes)
+        temp.flush()
+    finally:
+        temp.close()
+
+    logger.info(
+        "Decoded Base64 file: name=%s bytes=%d temp=%s",
+        file_name or "unknown",
+        len(raw_bytes),
+        temp.name,
+    )
+
+    return temp.name, len(raw_bytes)
 
 
-@app.get("/health")
-def health():
-    pool = get_pool(POOL_SIZE, MAX_POOL_SIZE)
+def resolve_request_file(
+    pdf_path: str | None,
+    file_base64: str | None,
+    file_name: str | None,
+) -> tuple[str, bool]:
+    """
+    Resolve an incoming file.
+
+    Returns:
+
+        (path, temporary_file)
+
+    temporary_file tells callers whether they need to delete it.
+    """
+
+    # Prefer Base64 when supplied.
+    #
+    # This is intentional.
+    #
+    # If both pdfPath and Base64 are sent, Base64 wins.
+    if file_base64:
+        path, _ = decode_base64_file(
+            file_base64,
+            file_name,
+        )
+
+        return path, True
+
+    # Local path fallback.
+    if pdf_path:
+        candidate = os.path.abspath(pdf_path)
+
+        if os.path.isfile(candidate):
+            return candidate, False
+
+    raise HTTPException(
+        status_code=400,
+        detail="No file supplied. Provide fileContentBase64.",
+    )
+
+
+def cleanup_temp_file(
+    path: str,
+    temporary_file: bool,
+) -> None:
+    if not temporary_file:
+        return
+
+    try:
+        if path and os.path.exists(path):
+            os.unlink(path)
+
+            logger.info(
+                "Deleted temporary OCR file: %s",
+                path,
+            )
+
+    except Exception as exc:
+        logger.warning(
+            "Could not delete temporary OCR file %s: %s",
+            path,
+            exc,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Confidence helper
+# ---------------------------------------------------------------------------
+
+def pct(value) -> float:
+    """
+    Paddle confidence normally arrives as 0.0 -> 1.0.
+
+    API exposes percentage 0 -> 100.
+    """
+
+    if value is None:
+        return 0.0
+
+    try:
+        return round(float(value) * 100.0, 1)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+# ---------------------------------------------------------------------------
+# Startup
+# ---------------------------------------------------------------------------
+
+@app.on_event("startup")
+def startup() -> None:
+    configure_logging(force=True)
+
+    logger.info("=" * 70)
+    logger.info(" CTS Cheque OCR")
+    logger.info(" Version: 4.0.0")
+    logger.info(" Starting worker processes: %s", POOL_SIZE)
+    logger.info(" Pool source: %s", POOL_SIZE_ORIGIN)
+    logger.info(" Maximum worker processes: %s", MAX_POOL_SIZE)
+
+    if NATIVE_THREADS is None:
+        logger.info(
+            " Native threads per Paddle engine: auto"
+        )
+    else:
+        logger.info(
+            " Native threads per Paddle engine: %s",
+            NATIVE_THREADS,
+        )
+
+    logger.info(
+        " Base64 file uploads: ENABLED"
+    )
+
+    logger.info("=" * 70)
+
+    get_pool(
+        POOL_SIZE,
+        MAX_POOL_SIZE,
+    )
+
+
+
+@app.get("/")
+async def root():
     return {
         "status": "ok",
-        # Field names kept for the Java client and UI; the unit is now a
-        # worker PROCESS rather than an engine-in-a-thread.
-        "workerThreads": pool.pool_size,      # worker processes that exist right now
-        "startingWorkerThreads": POOL_SIZE,
-        "maxWorkerThreads": MAX_POOL_SIZE,
-        "acceptedImageExtensions": sorted(IMAGE_EXTENSIONS),
-        "workerThreadsSource": POOL_SIZE_ORIGIN,
-        "nativeThreadsPerEngine": NATIVE_THREADS,
-        "configFile": str(CONFIG.source) if CONFIG.source else None,
+        "service": "CTS Cheque OCR",
+        "version": "4.0.0",
+        "base64": True,
+        "endpoints": {
+            "ocr": "/ocr/page",
+            "pageCount": "/pdf/page-count",
+            "render": "/render/page",
+            "pool": "/pool/ensure",
+            "health": "/health",
+        },
     }
 
 
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
+
+@app.get("/health")
+def health():
+    pool = get_pool(
+        POOL_SIZE,
+        MAX_POOL_SIZE,
+    )
+
+    return {
+        "status": "ok",
+        "service": "CTS Cheque OCR",
+        "version": "4.0.0",
+        "base64": True,
+        "workerThreads": pool.pool_size,
+        "startingWorkerThreads": POOL_SIZE,
+        "maxWorkerThreads": MAX_POOL_SIZE,
+        "acceptedImageExtensions": sorted(
+            IMAGE_EXTENSIONS
+        ),
+        "workerThreadsSource": POOL_SIZE_ORIGIN,
+        "nativeThreadsPerEngine": NATIVE_THREADS,
+        "configFile": (
+            str(CONFIG.source)
+            if CONFIG.source
+            else None
+        ),
+        "endpoints": {
+            "ocr": "/ocr/page",
+            "pageCount": "/pdf/page-count",
+            "render": "/render/page",
+            "pool": "/pool/ensure",
+            "health": "/health",
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pool
+# ---------------------------------------------------------------------------
+
+@app.post(
+    "/pool/ensure",
+    response_model=EnsurePoolResponse,
+)
+def ensure_pool(
+    req: EnsurePoolRequest,
+):
+    pool = get_pool(
+        POOL_SIZE,
+        MAX_POOL_SIZE,
+    )
+
+    granted = pool.ensure(
+        req.size
+    )
+
+    if granted < req.size:
+        logger.warning(
+            "Requested %d OCR workers but ceiling is %d. "
+            "Using %d workers.",
+            req.size,
+            MAX_POOL_SIZE,
+            granted,
+        )
+
+    return EnsurePoolResponse(
+        requested=req.size,
+        poolSize=granted,
+        maxPoolSize=MAX_POOL_SIZE,
+    )
+
+
+# ---------------------------------------------------------------------------
+# PDF page count
+# ---------------------------------------------------------------------------
+
+@app.post(
+    "/pdf/page-count",
+    response_model=PageCountResponse,
+)
+def get_page_count(
+    req: PageCountRequest,
+):
+    target_path = None
+    temporary_file = False
+
+    try:
+        target_path, temporary_file = resolve_request_file(
+            req.pdfPath,
+            req.fileContentBase64,
+            req.fileName,
+        )
+
+        count = page_count(
+            target_path
+        )
+
+        logger.info(
+            "Page count: file=%s pages=%d",
+            req.fileName or target_path,
+            count,
+        )
+
+        return PageCountResponse(
+            pageCount=count
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        logger.exception(
+            "Failed to read document"
+        )
+
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to read document: {exc}",
+        )
+
+    finally:
+        if target_path:
+            cleanup_temp_file(
+                target_path,
+                temporary_file,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Render
+# ---------------------------------------------------------------------------
+
+@app.post("/render/page")
+def render_page_endpoint(
+    req: RenderPageRequest,
+):
+    target_path = None
+    temporary_file = False
+
+    try:
+        target_path, temporary_file = resolve_request_file(
+            req.pdfPath,
+            req.fileContentBase64,
+            req.fileName,
+        )
+
+        image = render_page(
+            target_path,
+            req.pageNumber,
+            scale=req.scale,
+        )
+
+        buffer = io.BytesIO()
+
+        image.save(
+            buffer,
+            format="PNG",
+        )
+
+        logger.info(
+            "Rendered page: file=%s page=%d",
+            req.fileName or target_path,
+            req.pageNumber,
+        )
+
+        return Response(
+            content=buffer.getvalue(),
+            media_type="image/png",
+        )
+
+    except HTTPException:
+        raise
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        )
+
+    except Exception as exc:
+        logger.exception(
+            "Render failed"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Render failed: {exc}",
+        )
+
+    finally:
+        if target_path:
+            cleanup_temp_file(
+                target_path,
+                temporary_file,
+            )
+
+
+@app.post("/render/page-base64")
+def render_page_base64_endpoint(
+    req: RenderPageRequest,
+):
+    target_path = None
+    temporary_file = False
+
+    try:
+        target_path, temporary_file = resolve_request_file(
+            req.pdfPath,
+            req.fileContentBase64,
+            req.fileName,
+        )
+
+        image = render_page(
+            target_path,
+            req.pageNumber,
+            scale=req.scale,
+        )
+
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+
+        return {
+            "imageBase64": base64.b64encode(
+                buffer.getvalue()
+            ).decode("ascii")
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        logger.exception("Render base64 failed")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Render failed: {exc}",
+        )
+
+    finally:
+        if target_path:
+            cleanup_temp_file(target_path, temporary_file)
+
+# ---------------------------------------------------------------------------
+# OCR
+# ---------------------------------------------------------------------------
+
+@app.post(
+    "/ocr/page",
+    response_model=OcrPageResponse,
+)
+def ocr_page(
+    req: OcrPageRequest,
+):
+    target_path = None
+    temporary_file = False
+
+    try:
+        target_path, temporary_file = resolve_request_file(
+            req.pdfPath,
+            req.fileContentBase64,
+            req.fileName,
+        )
+
+        logger.info(
+            "OCR request: file=%s page=%d base64=%s",
+            req.fileName or target_path,
+            req.pageNumber,
+            bool(req.fileContentBase64),
+        )
+
+        pool = get_pool(
+            POOL_SIZE,
+            MAX_POOL_SIZE,
+        )
+
+        fields = pool.run_page(
+            target_path,
+            req.pageNumber,
+        )
+
+        result = OcrPageResponse(
+            pageNumber=req.pageNumber,
+
+            accountNumber=fields.get(
+                "accountNumber"
+            ),
+
+            accountNumberConfidencePercent=pct(
+                fields.get(
+                    "accountNumberOcrConf"
+                )
+            ),
+
+            accountHolderName=fields.get(
+                "accountHolderName"
+            ),
+
+            accountHolderConfidencePercent=pct(
+                fields.get(
+                    "accountHolderOcrConf"
+                )
+            ),
+
+            chequeDate=fields.get(
+                "chequeDate"
+            ),
+
+            chequeDateConfidencePercent=pct(
+                fields.get(
+                    "chequeDateOcrConf"
+                )
+            ),
+
+            amountInWords=fields.get(
+                "amountInWords"
+            ),
+
+            amountInWordsConfidencePercent=pct(
+                fields.get(
+                    "amountInWordsOcrConf"
+                )
+            ),
+
+            amountInFigures=fields.get(
+                "amountInFigures"
+            ),
+
+            amountInFiguresConfidencePercent=pct(
+                fields.get(
+                    "amountInFiguresOcrConf"
+                )
+            ),
+
+            needsReview=bool(
+                fields.get(
+                    "needsReview",
+                    False,
+                )
+            ),
+
+            reviewReasons=list(
+                fields.get(
+                    "reviewReasons",
+                    [],
+                ) or []
+            ),
+
+            rawTextLines=list(
+                fields.get(
+                    "rawTextLines",
+                    [],
+                ) or []
+            ),
+
+            ocrDurationMs=int(
+                fields.get(
+                    "ocrDurationMs",
+                    0,
+                ) or 0
+            ),
+        )
+
+        logger.info(
+            "OCR completed: file=%s page=%d",
+            req.fileName or target_path,
+            req.pageNumber,
+        )
+
+        return result
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        logger.exception(
+            "OCR failed for file=%s page=%d",
+            req.fileName or "unknown",
+            req.pageNumber,
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"OCR failed: {exc}",
+        )
+
+    finally:
+        if target_path:
+            cleanup_temp_file(
+                target_path,
+                temporary_file,
+            )
+
+# ---------------------------------------------------------------------------
+# Folder ingest
+# ---------------------------------------------------------------------------
+
+@app.get("/batches/pending")
+def list_batch_folders():
+    """
+    List batch folders that still have unprocessed files.
+    """
+
+    if not os.path.isdir(BATCH_ROOT):
+        logger.warning(
+            "[ingest] BATCH_ROOT does not exist: %s",
+            BATCH_ROOT,
+        )
+
+        return {
+            "batches": [],
+            "rootExists": False,
+        }
+
+    names = []
+
+    for name in sorted(os.listdir(BATCH_ROOT)):
+        folder = os.path.join(BATCH_ROOT, name)
+
+        if not os.path.isdir(folder):
+            continue
+
+        if name == PROCESSED_DIR:
+            continue
+
+        try:
+            processed = os.path.join(folder, PROCESSED_DIR)
+
+            done = (
+                set(os.listdir(processed))
+                if os.path.isdir(processed)
+                else set()
+            )
+
+            has_work = any(
+                os.path.isfile(os.path.join(folder, f))
+                and _is_supported(f)
+                and f not in done
+                for f in os.listdir(folder)
+            )
+
+        except OSError as exc:
+            logger.error(
+                "[ingest] cannot read %s: %s",
+                folder,
+                exc,
+            )
+            continue
+
+        if has_work:
+            names.append(name)
+
+    logger.info(
+        "[ingest] %d batch folder(s) with pending work",
+        len(names),
+    )
+
+    return {
+        "batches": names,
+        "rootExists": True,
+    }
+
+
+@app.get("/batch/{batch_id}/pending")
+def list_pending_files(batch_id: str):
+    """
+    List files in a batch folder that are not yet in processed/.
+    """
+
+    folder = _batch_dir(batch_id)
+
+    if not os.path.isdir(folder):
+        logger.warning(
+            "[ingest] batch=%s folder missing: %s",
+            batch_id,
+            folder,
+        )
+
+        return {
+            "batchId": batch_id,
+            "files": [],
+            "folderExists": False,
+        }
+
+    processed = _processed_dir(folder)
+
+    done = {
+        f
+        for f in os.listdir(processed)
+        if os.path.isfile(os.path.join(processed, f))
+    }
+
+    files = []
+    skipped = []
+    already = 0
+
+    # Non-recursive by design.
+    for name in sorted(os.listdir(folder)):
+        full = os.path.join(folder, name)
+
+        # Skips the processed/ directory itself.
+        if not os.path.isfile(full):
+            continue
+
+        if not _is_supported(name):
+            skipped.append(name)
+            continue
+
+        if name in done:
+            already += 1
+            continue
+
+        files.append(name)
+
+    if skipped:
+        logger.info(
+            "[ingest] batch=%s unsupported skipped: %s",
+            batch_id,
+            skipped,
+        )
+
+    logger.info(
+        "[ingest] batch=%s pending=%d alreadyDone=%d skipped=%d",
+        batch_id,
+        len(files),
+        already,
+        len(skipped),
+    )
+
+    return {
+        "batchId": batch_id,
+        "files": files,
+        "folderExists": True,
+    }
+
+
+@app.post("/batch/{batch_id}/mark-processed")
+def mark_file_processed(
+    batch_id: str,
+    req: BatchFileRequest,
+):
+    """
+    Copy a file into processed/. The original stays in place.
+    """
+
+    folder = _batch_dir(batch_id)
+
+    name = os.path.basename(req.filename)
+
+    source = os.path.join(folder, name)
+
+    if not os.path.isfile(source):
+        logger.warning(
+            "[ingest] batch=%s source missing: %s",
+            batch_id,
+            name,
+        )
+
+        raise HTTPException(
+            status_code=404,
+            detail="File not found",
+        )
+
+    target = os.path.join(
+        _processed_dir(folder),
+        name,
+    )
+
+    if os.path.isfile(target):
+        logger.info(
+            "[ingest] batch=%s already marked: %s",
+            batch_id,
+            name,
+        )
+
+        return {
+            "marked": True,
+            "filename": name,
+            "alreadyMarked": True,
+        }
+
+    try:
+        shutil.copy2(source, target)
+
+    except Exception as exc:
+        logger.exception(
+            "[ingest] batch=%s copy failed: %s",
+            batch_id,
+            name,
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Copy failed: {exc}",
+        )
+
+    logger.info(
+        "[ingest] batch=%s copied to processed/: %s",
+        batch_id,
+        name,
+    )
+
+    return {
+        "marked": True,
+        "filename": name,
+        "alreadyMarked": False,
+    }
+
+
+@app.post("/batch/{batch_id}/process")
+def process_batch_chunk(
+    batch_id: str,
+    req: BatchChunkRequest,
+):
+    """
+    OCR every page of every file in the chunk, using the existing pool.
+    """
+
+    folder = _batch_dir(batch_id)
+
+    if not os.path.isdir(folder):
+        raise HTTPException(
+            status_code=404,
+            detail="Batch folder not found",
+        )
+
+    names = [
+        os.path.basename(f)
+        for f in req.files
+    ][:MAX_CHUNK]
+
+    if not names:
+        return {
+            "batchId": batch_id,
+            "results": [],
+        }
+
+    pool = get_pool(
+        POOL_SIZE,
+        MAX_POOL_SIZE,
+    )
+
+    logger.info(
+        "[ingest] batch=%s chunk files=%d pool=%d",
+        batch_id,
+        len(names),
+        pool.pool_size,
+    )
+
+    results = []
+
+    for name in names:
+        path = os.path.join(folder, name)
+
+        if not os.path.isfile(path):
+            results.append({
+                "filename": name,
+                "pageNumber": 1,
+                "status": "OCR_FAILED",
+                "error": "File disappeared before processing",
+            })
+            continue
+
+        try:
+            pages = page_count(path)
+
+        except Exception as exc:
+            logger.exception(
+                "[ingest] batch=%s page-count failed: %s",
+                batch_id,
+                name,
+            )
+
+            results.append({
+                "filename": name,
+                "pageNumber": 1,
+                "status": "OCR_FAILED",
+                "error": f"Page count failed: {exc}",
+            })
+            continue
+
+        for page in range(1, pages + 1):
+            try:
+                fields = pool.run_page(path, page)
+
+                results.append({
+                    "filename": name,
+                    "pageNumber": page,
+                    "status": "PROCESSED",
+
+                    "accountNumber": fields.get("accountNumber"),
+                    "accountNumberConfidencePercent": pct(
+                        fields.get("accountNumberOcrConf")
+                    ),
+
+                    "accountHolderName": fields.get("accountHolderName"),
+                    "accountHolderConfidencePercent": pct(
+                        fields.get("accountHolderOcrConf")
+                    ),
+
+                    "chequeDate": fields.get("chequeDate"),
+                    "chequeDateConfidencePercent": pct(
+                        fields.get("chequeDateOcrConf")
+                    ),
+
+                    "amountInWords": fields.get("amountInWords"),
+                    "amountInWordsConfidencePercent": pct(
+                        fields.get("amountInWordsOcrConf")
+                    ),
+
+                    "amountInFigures": fields.get("amountInFigures"),
+                    "amountInFiguresConfidencePercent": pct(
+                        fields.get("amountInFiguresOcrConf")
+                    ),
+
+                    "needsReview": bool(
+                        fields.get("needsReview", False)
+                    ),
+
+                    "reviewReasons": list(
+                        fields.get("reviewReasons", []) or []
+                    ),
+
+                    "ocrDurationMs": int(
+                        fields.get("ocrDurationMs", 0) or 0
+                    ),
+                })
+
+            except Exception as exc:
+                logger.exception(
+                    "[ingest] batch=%s OCR failed file=%s page=%d",
+                    batch_id,
+                    name,
+                    page,
+                )
+
+                results.append({
+                    "filename": name,
+                    "pageNumber": page,
+                    "status": "OCR_FAILED",
+                    "error": str(exc),
+                })
+
+    ok = sum(
+        1
+        for r in results
+        if r["status"] == "PROCESSED"
+    )
+
+    logger.info(
+        "[ingest] batch=%s chunk done ok=%d failed=%d",
+        batch_id,
+        ok,
+        len(results) - ok,
+    )
+
+    return {
+        "batchId": batch_id,
+        "results": results,
+    }
+
+
+@app.get("/batch/{batch_id}/file-base64")
+def get_file_base64(
+    batch_id: str,
+    filename: str,
+):
+    """
+    Return one batch file as Base64, so ServiceNow can attach the original.
+    """
+
+    folder = _batch_dir(batch_id)
+
+    name = os.path.basename(filename)
+
+    path = os.path.join(folder, name)
+
+    if not os.path.isfile(path):
+        logger.warning(
+            "[ingest] batch=%s file-base64 missing: %s",
+            batch_id,
+            name,
+        )
+
+        raise HTTPException(
+            status_code=404,
+            detail="File not found",
+        )
+
+    with open(path, "rb") as handle:
+        raw = handle.read()
+
+    content_type = _CONTENT_TYPES.get(
+        Path(name).suffix.lower(),
+        "application/octet-stream",
+    )
+
+    logger.info(
+        "[ingest] batch=%s file-base64 %s bytes=%d",
+        batch_id,
+        name,
+        len(raw),
+    )
+
+    return {
+        "filename": name,
+        "contentType": content_type,
+        "fileContentBase64": base64.b64encode(raw).decode("ascii"),
+    }
+
+# ---------------------------------------------------------------------------
+# Direct execution
+# ---------------------------------------------------------------------------
+
 if __name__ == "__main__":
-    # Lets you just hit Run on this file in the IDE. Identical to:
-    #   uvicorn main:app --host 0.0.0.0 --port 8000
-    # Make sure the working directory is ocr-service/, otherwise the "app"
-    # package imports above won't resolve.
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=8000,
+    )
