@@ -1,0 +1,6 @@
+{
+  "scope": "x_2093808_cts_appl",
+  "scopeId": "471b999d83b0531036e374f6feaad314",
+  "name": "CTS Application",
+  "tsconfigPath": "./src/server/tsconfig.json"
+}
