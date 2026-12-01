@@ -51,7 +51,8 @@ from app.config import apply_native_thread_limits, load_config
 # decides how many cores EACH worker takes. Keep it in step with the worker
 # count: workers x native-threads should not exceed the core count.
 os.environ["FLAGS_use_mkldnn"] = "0"
-_NATIVE_THREADS = apply_native_thread_limits(load_config())
+_CONFIG = load_config()
+_NATIVE_THREADS = apply_native_thread_limits(_CONFIG)
 
 from paddleocr import PaddleOCR
 
@@ -130,9 +131,27 @@ def hold_for_warmup(target: int, timeout: float = 180.0) -> int:
     return os.getpid()
 
 
+def _detection_settings() -> dict:
+    """
+    PaddleOCR shrinks the image to det_limit_side_len (default 960 px) before
+    looking for text. Our preprocessed cheques are ~2560 px wide, so at 960
+    small printed text vanished — on a real HDFC cheque that was the account
+    holder's name under the signature. Unclip ratio widens each found box so
+    its last letter is not cut off ("PAWAL" for "PAWALE").
+    """
+    limit = _CONFIG.get_int("ocr.det.limit-side-len", 2000)
+    unclip = _CONFIG.get("ocr.det.unclip-ratio")
+    try:
+        unclip = float(unclip) if unclip else 2.0
+    except ValueError:
+        unclip = 2.0
+    return {"det_limit_side_len": limit, "det_db_unclip_ratio": unclip}
+
+
 def _build_engine():
     return PaddleOCR(use_angle_cls=True, lang="en", show_log=False,
-                     enable_mkldnn=False, use_gpu=False, ir_optim=False)
+                     enable_mkldnn=False, use_gpu=False, ir_optim=False,
+                     **_detection_settings())
 
 
 def _engine():
@@ -147,16 +166,24 @@ def _engine():
     return _ENGINE
 
 
-def _image_to_lines(image) -> list:
+def _ocr_raw(image) -> list:
+    """Exactly what PaddleOCR.ocr() returns for the image, untouched."""
+    return _engine().ocr(image, cls=True)
+
+
+def _raw_to_lines(raw) -> list:
     """(text, confidence) per recognised line, straight from PaddleOCR."""
-    result = _engine().ocr(image, cls=True)
     lines = []
-    for page in result:
+    for page in raw:
         if not page:
             continue
         for _box, (text, confidence) in page:
             lines.append((text, float(confidence)))
     return lines
+
+
+def _image_to_lines(image) -> list:
+    return _raw_to_lines(_ocr_raw(image))
 
 
 def run_page(pdf_path: str, page_number: int) -> dict:
@@ -181,9 +208,12 @@ def run_page(pdf_path: str, page_number: int) -> dict:
     extra_scale = 2.0 if is_image_file(pdf_path) else 1.0
     processed = preprocess_for_ocr(page_image, extra_scale=extra_scale)
 
-    ocr_lines = _image_to_lines(processed)
+    raw = _ocr_raw(processed)
+    ocr_lines = _raw_to_lines(raw)
     raw_text = "\n".join(text for text, _ in ocr_lines)
-    fields = extract_fields(raw_text, [conf for _, conf in ocr_lines])
+    # Boxes in the same order as ocr_lines, for position-based rules.
+    boxes = [box for page in raw if page for box, _ in page]
+    fields = extract_fields(raw_text, [conf for _, conf in ocr_lines], boxes)
 
     return {
         "accountNumber": fields.account_number,

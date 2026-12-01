@@ -16,7 +16,11 @@ ACCOUNT_LABEL_RE = re.compile(
     r"(?:a/?c\.?\s*no\.?|account\s*no\.?|acct\.?\s*no\.?)\s*[:\-]?\s*([0-9Xx*\s]{6,20})",
     re.IGNORECASE,
 )
-BARE_ACCOUNT_RE = re.compile(r"\b(\d{9,18})\b")
+# Digit-bounded, not word-bounded: PaddleOCR glues the neighbouring box onto
+# the number ("50100858447120SBC" from "50100858447120  SB A/C" on an HDFC
+# cheque), and \b never matches between "0" and "S", so the real number was
+# dropped. A longer digit run still cannot be cut into a 9-18 digit piece.
+BARE_ACCOUNT_RE = re.compile(r"(?<!\d)(\d{9,18})(?!\d)")
 # The label WITHOUT a value glued to it. PaddleOCR detects "A/c No." and the
 # number printed beside it as two SEPARATE boxes far more often than not, which
 # puts them on two different lines — ACCOUNT_LABEL_RE above then matches nothing
@@ -76,7 +80,17 @@ AMOUNT_NUMERIC_RE = re.compile(
 )
 
 AMOUNT_WORDS_LEAD_RE = re.compile(r"(?:rupees|inr)\s+(.+?)(?:\s+only\b|$)", re.IGNORECASE)
-PAY_LINE_RE = re.compile(r"^\s*pay\b", re.IGNORECASE)
+# No word boundary after "pay": the handwritten payee runs straight into the
+# printed word, so OCR returns "Payan" / "PayaRcDSoluleontand" for
+# "Pay RCD Solution..." and \b never fired — leaving the payee eligible as
+# the account holder. "Payable at par ..." is excluded explicitly.
+PAY_LINE_RE = re.compile(r"^\s*pay(?!able)", re.IGNORECASE)
+
+# The printed placeholder under the holder's name. OCR often drops the space
+# ("Pleasesign above") or garbles the Hindi after it, so match loosely.
+SIGN_PLACEHOLDER_RE = re.compile(r"please\s*sign|sign\s*above", re.IGNORECASE)
+# How far above the placeholder the name may sit, in placeholder line heights.
+SIGN_NAME_MAX_GAP = 4.0
 SIGN_CONTEXT_RE = re.compile(
     r"please\s*sign|authoris(?:ed|ation)|authoriz(?:ed|ation)|signatory", re.IGNORECASE
 )
@@ -117,6 +131,13 @@ FOR_HOLDER_RE = re.compile(r"^for\s+(?=\S)", re.IGNORECASE)
 #   < 5   "PDF", "SHAC", "044"          - badges and noise
 #   > 20  "PAASECTOASOINOWOLRLLETAFCA"  - a mangled address line
 BEST_EFFORT_NAME_RE = re.compile(r"^[A-Za-z]{5,20}$")
+
+# The printed holder name under the signature, read WITHOUT its spaces —
+# "PRIYANKAANKUSHPAWAE" for "PRIYANKA ANKUSH PAWALE" on a real HDFC cheque.
+# Bold condensed capitals leave gaps too narrow for PaddleOCR to emit a space,
+# so NAME_LIKE_RE (2-4 words) rejects it. Only trusted next to the signature
+# line, and only in capitals, which is how banks print that name.
+GLUED_SIGNATURE_NAME_RE = re.compile(r"^[A-Z][A-Z ]{7,39}$")
 
 # "DDMMYYYY" is the printed date-box template. It is all caps, all letters and
 # 8 long, so it clears BEST_EFFORT_NAME_RE and would otherwise be read as a name.
@@ -274,6 +295,88 @@ def payee_line_indexes(lines: List[str]) -> set:
     return blocked
 
 
+def _box_extent(box):
+    """(x0, y0, x1, y1) of a PaddleOCR 4-point box, or None."""
+    if not box:
+        return None
+    xs = [float(p[0]) for p in box]
+    ys = [float(p[1]) for p in box]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def clean_signature_name(raw: str) -> str:
+    """The line above the sign placeholder, minus asides, "For " and edge junk."""
+    text = PARENTHETICAL_RE.sub(" ", raw)
+    text = FOR_HOLDER_RE.sub("", text.strip(), count=1)
+    text = LEADING_TRAILING_JUNK_RE.sub("", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _is_signature_name(raw: str) -> bool:
+    """
+    Loose on purpose — whatever is printed above "Please sign above" is the
+    holder, company names included ("RCD SOLUTION AND SERVICES PVT LTD").
+    Only rules out what cannot be a name: digits, the bank's own name, pure
+    document vocabulary, or too little text.
+    """
+    text = clean_signature_name(raw)
+    if len(re.sub(r"[^A-Za-z]", "", text)) < 3:
+        return False
+    if re.search(r"\d", text) or not re.fullmatch(r"[A-Za-z .&'\-]+", text):
+        return False
+    if SIGN_PLACEHOLDER_RE.search(text) or re.search(r"bank", text, re.IGNORECASE):
+        return False
+    tokens = [t for t in text.split() if t]
+    return not all(SOFT_DESCRIPTOR_RE.match(t) for t in tokens)
+
+
+def name_above_sign_placeholder(lines: List[str], boxes: list, payee_idxs: set) -> int:
+    """
+    Index of the line printed directly above "Please sign above", or -1.
+
+    With boxes: the closest line whose bottom edge is above the placeholder's
+    top, within SIGN_NAME_MAX_GAP line heights, and overlapping it
+    horizontally. Without boxes: the line just before it in reading order.
+    """
+    sign_idx = next((i for i, l in enumerate(lines) if SIGN_PLACEHOLDER_RE.search(l)), -1)
+    if sign_idx == -1:
+        return -1
+
+    sign = _box_extent(boxes[sign_idx]) if sign_idx < len(boxes) else None
+    if sign is None:
+        prev = sign_idx - 1
+        return prev if prev >= 0 and prev not in payee_idxs and _is_signature_name(lines[prev]) else -1
+
+    sx0, sy0, sx1, sy1 = sign
+    height = max(sy1 - sy0, 1.0)
+    # With positions, the payee is whatever shares the "Pay" ROW — reading
+    # order can put any line straight after "Pay", so payee_idxs is too blunt.
+    pay_rows = [_box_extent(boxes[i]) for i, l in enumerate(lines)
+                if PAY_LINE_RE.search(l) and i < len(boxes) and boxes[i]]
+    best, best_gap = -1, None
+    for i, line in enumerate(lines):
+        if i == sign_idx or i >= len(boxes):
+            continue
+        ext = _box_extent(boxes[i])
+        if ext is None:
+            continue
+        x0, y0, x1, y1 = ext
+        if PAY_LINE_RE.search(line) or any(
+                p and y0 < p[3] and y1 > p[1] for p in pay_rows):
+            continue
+        centre_y = (y0 + y1) / 2
+        gap = sy0 - centre_y
+        if gap <= 0 or gap > SIGN_NAME_MAX_GAP * height:
+            continue
+        if x1 < sx0 - height or x0 > sx1 + height:   # not in the same column
+            continue
+        if not _is_signature_name(line):
+            continue
+        if best_gap is None or gap < best_gap:
+            best, best_gap = i, gap
+    return best
+
+
 def normalize_indian_amount(raw: str) -> str:
     """
     Indian cheque amounts group as XX,XX,XXX (last group 3 digits, middle groups
@@ -329,21 +432,28 @@ class ExtractedCheck:
     raw_text: str = ""
 
 
-def extract_fields(raw_text: str, line_confidences: Optional[List[float]] = None) -> ExtractedCheck:
+def extract_fields(raw_text: str, line_confidences: Optional[List[float]] = None,
+                   line_boxes: Optional[list] = None) -> ExtractedCheck:
     """
     line_confidences, when given, is PaddleOCR's per-line character confidence,
     positionally aligned with raw_text's lines BEFORE blank-stripping. Each
     field then carries the confidence of the line it was read from.
+
+    line_boxes, aligned the same way, is each line's 4-point PaddleOCR box.
+    It lets the holder name be taken from what is physically ABOVE the
+    "Please sign above" placeholder rather than from reading order.
     """
     raw_lines = (raw_text or "").split("\n")
     if line_confidences is None:
         line_confidences = [None] * len(raw_lines)
     # Pad/truncate defensively so a mismatch can never raise mid-extraction.
     line_confidences = (list(line_confidences) + [None] * len(raw_lines))[:len(raw_lines)]
+    line_boxes = (list(line_boxes or []) + [None] * len(raw_lines))[:len(raw_lines)]
 
-    kept = [(l.strip(), c) for l, c in zip(raw_lines, line_confidences) if l.strip()]
-    lines = [t for t, _ in kept]
-    confs = [c for _, c in kept]
+    kept = [(l.strip(), c, b) for l, c, b in zip(raw_lines, line_confidences, line_boxes) if l.strip()]
+    lines = [t for t, _, _ in kept]
+    confs = [c for _, c, _ in kept]
+    boxes = [b for _, _, b in kept]
 
     def conf_at(index: int) -> Optional[float]:
         return confs[index] if 0 <= index < len(confs) else None
@@ -397,8 +507,19 @@ def extract_fields(raw_text: str, line_confidences: Optional[List[float]] = None
     # "Authorised signatory" — check nearby lines before a blind scan.
     payee_idxs = payee_line_indexes(lines)
 
+    # 0. The text printed directly ABOVE "Please sign above". On a personalised
+    #    cheque that line IS the account holder, so it outranks every other rule.
+    #    The payee (handwritten after "Pay") is never above the placeholder.
+    above_idx = name_above_sign_placeholder(lines, boxes, payee_idxs)
+    if above_idx != -1:
+        result.holder_name = clean_signature_name(lines[above_idx])
+        result.holder_conf = 0.9
+        result.holder_ocr_conf = conf_at(above_idx)
+
     # 1. An explicit "A/c Name:" label is the only thing worth full confidence.
     for i, line in enumerate(lines):
+        if result.holder_name:
+            break
         m = NAME_LABEL_RE.search(line)
         if m:
             labelled = PARENTHETICAL_RE.sub(" ", m.group(1))
@@ -445,6 +566,21 @@ def extract_fields(raw_text: str, line_confidences: Optional[List[float]] = None
                 if candidate:
                     result.holder_name = candidate
                     result.holder_conf = 0.7
+                    result.holder_ocr_conf = conf_at(i)
+                    break
+            # Same window, but the name came back with its spaces missing.
+            if not result.holder_name:
+                for i in candidate_idxs:
+                    if i < 0 or i >= len(lines) or i == sign_idx or i in payee_idxs:
+                        continue
+                    line = lines[i].strip()
+                    if not GLUED_SIGNATURE_NAME_RE.match(line) or DATE_TEMPLATE_RE.match(line):
+                        continue
+                    if BANK_KEYWORDS.search(line) or HARD_NON_NAME_RE.search(line) \
+                            or SOFT_DESCRIPTOR_RE.match(line) or "BANK" in line:
+                        continue
+                    result.holder_name = line
+                    result.holder_conf = 0.6
                     result.holder_ocr_conf = conf_at(i)
                     break
 

@@ -310,6 +310,10 @@ class OcrPageResponse(BaseModel):
 
     ocrDurationMs: int
 
+    # Set only when OCR itself failed (batch path), so the caller can mark
+    # the cheque failed instead of "processed with no fields".
+    error: str | None = None
+
 
 class EnsurePoolRequest(BaseModel):
     size: int = Field(
@@ -1394,6 +1398,428 @@ def get_file_base64(
         "contentType": content_type,
         "fileContentBase64": base64.b64encode(raw).decode("ascii"),
     }
+
+
+# ---------------------------------------------------------------------------
+# BATCH OCR (Multiple cheques in parallel)
+# ---------------------------------------------------------------------------
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+
+
+class OcrBatchRequest(BaseModel):
+    """
+    Process multiple cheques in parallel.
+    ServiceNow sends this.
+    """
+    batch_id: str
+    cheques: list[OcrPageRequest]
+    # How many cheques to OCR at the same time. Defaults to all of them,
+    # bounded by the worker pool (MAX_POOL_SIZE).
+    worker_threads: int | None = None
+
+
+class OcrBatchResponse(BaseModel):
+    """
+    Batch results.
+    """
+    success: bool
+    batch_id: str
+    processed: int
+    failed: int
+    results: list[OcrPageResponse]
+    processing_time_seconds: float
+
+
+@app.post(
+    "/ocr/batch",
+    response_model=OcrBatchResponse,
+)
+def ocr_batch(req: OcrBatchRequest):
+    """
+    Process multiple cheques in PARALLEL.
+
+    The ServiceNow background processor sends `worker_threads` cheques per
+    call; they run concurrently on the OCR worker pool and come back in the
+    same order they were sent.
+    """
+    
+    start_time = time.time()
+    batch_id = req.batch_id
+    cheques = req.cheques
+    
+    if not cheques:
+        return OcrBatchResponse(
+            success=False,
+            batch_id=batch_id,
+            processed=0,
+            failed=0,
+            results=[],
+            processing_time_seconds=0.0,
+        )
+    
+    logger.info(
+        "[BATCH] Starting batch OCR: batch=%s cheques=%d",
+        batch_id,
+        len(cheques),
+    )
+    
+    # Results go back in REQUEST order: the caller matches result[i] to
+    # cheque[i], and the response carries no other identifier.
+    workers = req.worker_threads or len(cheques)
+    workers = max(1, min(workers, len(cheques), MAX_POOL_SIZE))
+
+    # Start the worker processes up front; the pool's gate caps real
+    # concurrency at the number of READY workers.
+    get_pool(POOL_SIZE, MAX_POOL_SIZE).ensure(workers)
+
+    results: list[OcrPageResponse | None] = [None] * len(cheques)
+    done = 0
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {
+            executor.submit(process_single_cheque_from_request, cheque): index
+            for index, cheque in enumerate(cheques)
+        }
+
+        for future in as_completed(futures):
+            index = futures[future]
+            done += 1
+            try:
+                result = future.result()
+            except Exception as e:
+                result = failed_ocr_response(cheques[index].pageNumber or 1, str(e))
+            results[index] = result
+            logger.info(
+                "[BATCH] [%d/%d] %s %s | Confidence: %.1f%% | Time: %.1fs",
+                done,
+                len(cheques),
+                "FAILED" if result.error else "OK",
+                cheques[index].fileName or "unknown",
+                result.accountNumberConfidencePercent or 0,
+                time.time() - start_time,
+            )
+
+    elapsed = time.time() - start_time
+    failed = len([r for r in results if r.error])
+    successful = len(results) - failed
+    
+    logger.info(
+        "[BATCH] Batch completed: batch=%s | Successful: %d | Failed: %d | Time: %.1fs",
+        batch_id,
+        successful,
+        failed,
+        elapsed,
+    )
+    
+    return OcrBatchResponse(
+        success=True,
+        batch_id=batch_id,
+        processed=successful,
+        failed=failed,
+        results=results,
+        processing_time_seconds=round(elapsed, 1),
+    )
+
+
+def failed_ocr_response(page_number: int, message: str) -> OcrPageResponse:
+    return OcrPageResponse(
+        pageNumber=page_number,
+        accountNumber=None,
+        accountNumberConfidencePercent=0.0,
+        accountHolderName=None,
+        accountHolderConfidencePercent=0.0,
+        chequeDate=None,
+        chequeDateConfidencePercent=0.0,
+        amountInWords=None,
+        amountInWordsConfidencePercent=0.0,
+        amountInFigures=None,
+        amountInFiguresConfidencePercent=0.0,
+        needsReview=True,
+        reviewReasons=[message],
+        rawTextLines=[],
+        ocrDurationMs=0,
+        error=message,
+    )
+
+
+def process_single_cheque_from_request(req: OcrPageRequest) -> OcrPageResponse:
+    """
+    Process ONE cheque from batch request (runs in thread pool).
+    """
+    target_path = None
+    temporary_file = False
+    start_time = time.time()
+    
+    try:
+        target_path, temporary_file = resolve_request_file(
+            req.pdfPath,
+            req.fileContentBase64,
+            req.fileName,
+        )
+        
+        pool = get_pool(POOL_SIZE, MAX_POOL_SIZE)
+        
+        fields = pool.run_page(
+            target_path,
+            req.pageNumber,
+        )
+        
+        result = OcrPageResponse(
+            pageNumber=req.pageNumber,
+            accountNumber=fields.get("accountNumber"),
+            accountNumberConfidencePercent=pct(
+                fields.get("accountNumberOcrConf")
+            ),
+            accountHolderName=fields.get("accountHolderName"),
+            accountHolderConfidencePercent=pct(
+                fields.get("accountHolderOcrConf")
+            ),
+            chequeDate=fields.get("chequeDate"),
+            chequeDateConfidencePercent=pct(
+                fields.get("chequeDateOcrConf")
+            ),
+            amountInWords=fields.get("amountInWords"),
+            amountInWordsConfidencePercent=pct(
+                fields.get("amountInWordsOcrConf")
+            ),
+            amountInFigures=fields.get("amountInFigures"),
+            amountInFiguresConfidencePercent=pct(
+                fields.get("amountInFiguresOcrConf")
+            ),
+            needsReview=bool(fields.get("needsReview", False)),
+            reviewReasons=list(fields.get("reviewReasons", []) or []),
+            rawTextLines=list(fields.get("rawTextLines", []) or []),
+            ocrDurationMs=int(fields.get("ocrDurationMs", 0) or 0),
+        )
+        
+        return result
+        
+    except Exception as exc:
+        logger.exception(
+            "Batch cheque OCR failed: file=%s page=%d",
+            req.fileName or "unknown",
+            req.pageNumber,
+        )
+        
+        return failed_ocr_response(req.pageNumber, str(exc))
+    
+    finally:
+        if target_path:
+            cleanup_temp_file(target_path, temporary_file)
+
+# ---------------------------------------------------------------------------
+# Inbox folder bridge — polled by the ServiceNow scheduled job
+# ---------------------------------------------------------------------------
+#
+# ServiceNow runs in the cloud and cannot open a folder on this machine, so
+# these three endpoints are its hands: list the inbox, read one file, copy
+# finished files to the processed folder. ServiceNow decides WHICH files are
+# new (it keeps the ledger); this side never moves or deletes anything.
+
+from fastapi import Header
+
+INBOX_DIR = (CONFIG.get("ocr.inbox.dir") or os.environ.get("OCR_INBOX_DIR") or "").strip()
+INBOX_PROCESSED_DIR = (
+    CONFIG.get("ocr.inbox.processed-dir") or os.environ.get("OCR_INBOX_PROCESSED_DIR") or ""
+).strip()
+# A file modified this recently may still be being copied in — skip it until
+# the next poll rather than OCR half a file.
+INBOX_SETTLE_SECONDS = CONFIG.get_int("ocr.inbox.settle-seconds", 30)
+# Shared secret ServiceNow sends as X-Api-Key. The ngrok URL is public, so
+# without it anyone who finds the URL could list and download cheque images.
+BRIDGE_API_KEY = (CONFIG.get("ocr.bridge.api-key") or os.environ.get("OCR_BRIDGE_API_KEY") or "").strip()
+
+
+class InboxFileRequest(BaseModel):
+    name: str
+    # Batch sub-folder the file is in; "" for a file directly in the inbox.
+    folder: str = ""
+
+
+class InboxCopyRequest(BaseModel):
+    batchId: str
+    names: list[str]
+    folder: str = ""
+
+
+def _require_key(x_api_key: str | None) -> None:
+    if not BRIDGE_API_KEY:
+        logger.warning("[inbox] ocr.bridge.api-key is not set — inbox endpoints are unprotected")
+        return
+    if (x_api_key or "") != BRIDGE_API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-Api-Key")
+
+
+def _require_inbox() -> str:
+    if not INBOX_DIR:
+        raise HTTPException(status_code=503, detail="ocr.inbox.dir is not configured")
+    return INBOX_DIR
+
+
+def _single_segment(value: str, what: str, allow_empty: bool) -> str:
+    """One plain path segment — anything that could climb out of a folder is refused."""
+    if value == "" and allow_empty:
+        return ""
+    base = os.path.basename(value or "")
+    if not base or base != value or base in (".", ".."):
+        raise HTTPException(status_code=400, detail=f"Invalid {what}")
+    return base
+
+
+def _inbox_path(name: str, folder: str = "") -> str:
+    """inbox/<folder>/<name>, both single segments."""
+    folder = _single_segment(folder, "folder", allow_empty=True)
+    name = _single_segment(name, "file name", allow_empty=False)
+    return os.path.join(_require_inbox(), folder, name) if folder else os.path.join(_require_inbox(), name)
+
+
+def _is_processed_dir(path: str) -> bool:
+    return bool(INBOX_PROCESSED_DIR) and os.path.normcase(os.path.abspath(path)) == os.path.normcase(
+        os.path.abspath(INBOX_PROCESSED_DIR))
+
+
+@app.get("/inbox/files")
+def inbox_files(x_api_key: str | None = Header(default=None)):
+    """
+    Every supported file in the inbox: directly inside it (folder "") and one
+    level down in batch sub-folders (folder "BATCH_1"). Size and modified time
+    let ServiceNow recognise files it has already taken.
+
+    A sub-folder with ANY file modified in the last settle seconds is listed
+    in `settlingFolders` and its files are held back, so a batch still being
+    copied in is taken whole on a later poll instead of split in two.
+    """
+    _require_key(x_api_key)
+    root = _require_inbox()
+    if not os.path.isdir(root):
+        logger.warning("[inbox] folder does not exist: %s", root)
+        return {"inboxDir": root, "exists": False, "files": [], "settling": 0, "settlingFolders": []}
+
+    now = time.time()
+    files, settling_folders, settling = [], [], 0
+
+    def scan(folder_rel: str, folder_abs: str) -> None:
+        nonlocal settling
+        found, busy = [], False
+        for name in sorted(os.listdir(folder_abs)):
+            full = os.path.join(folder_abs, name)
+            if not os.path.isfile(full) or not _is_supported(name):
+                continue
+            stat = os.stat(full)
+            if now - stat.st_mtime < INBOX_SETTLE_SECONDS:
+                busy = True
+                settling += 1
+                continue
+            found.append({"folder": folder_rel, "name": name, "size": stat.st_size,
+                          "modifiedMs": int(stat.st_mtime * 1000)})
+        if busy and folder_rel:
+            settling_folders.append(folder_rel)   # hold the whole batch folder back
+        else:
+            files.extend(found)
+
+    scan("", root)
+    for entry in sorted(os.listdir(root)):
+        sub = os.path.join(root, entry)
+        if os.path.isdir(sub) and not _is_processed_dir(sub):
+            scan(entry, sub)
+
+    logger.info("[inbox] %d ready, %d settling (folders still copying: %s) in %s",
+                len(files), settling, settling_folders or "none", root)
+    return {"inboxDir": root, "exists": True, "files": files,
+            "settling": settling, "settlingFolders": settling_folders}
+
+
+@app.post("/inbox/file")
+def inbox_file(req: InboxFileRequest, x_api_key: str | None = Header(default=None)):
+    """One inbox file as Base64. Read-only: the file stays where it is."""
+    _require_key(x_api_key)
+    path = _inbox_path(req.name, req.folder)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="File not found")
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    encoded = base64.b64encode(raw).decode("ascii")
+    if len(encoded) > MAX_BASE64_CHARS:
+        raise HTTPException(status_code=413, detail="File too large")
+    return {
+        "folder": req.folder,
+        "name": req.name,
+        "size": len(raw),
+        "contentType": _CONTENT_TYPES.get(Path(req.name).suffix.lower(), "application/octet-stream"),
+        "fileContentBase64": encoded,
+    }
+
+
+@app.post("/inbox/copy-processed")
+def inbox_copy_processed(req: InboxCopyRequest, x_api_key: str | None = Header(default=None)):
+    """
+    COPIES finished files to <processed-dir>/<batch folder>/ — the same folder
+    name they had in the inbox (or <batchId>/ for files that were loose in
+    the inbox root). The originals are never moved or deleted.
+    """
+    _require_key(x_api_key)
+    if not INBOX_PROCESSED_DIR:
+        raise HTTPException(status_code=503, detail="ocr.inbox.processed-dir is not configured")
+    batch = _single_segment(req.batchId, "batchId", allow_empty=False)
+    folder = _single_segment(req.folder, "folder", allow_empty=True)
+
+    target_dir = os.path.join(INBOX_PROCESSED_DIR, folder or batch)
+    os.makedirs(target_dir, exist_ok=True)
+
+    results = []
+    for name in req.names:
+        try:
+            source = _inbox_path(name, folder)
+            target = os.path.join(target_dir, os.path.basename(name))
+            if not os.path.isfile(source):
+                results.append({"name": name, "copied": False, "error": "Source file not found"})
+                continue
+            # Same name already there from an earlier pass: refresh it, so the
+            # backup always matches the file that was just processed.
+            shutil.copy2(source, target)
+            results.append({"name": name, "copied": True})
+        except HTTPException as exc:
+            results.append({"name": name, "copied": False, "error": str(exc.detail)})
+        except Exception as exc:
+            logger.exception("[inbox] copy failed: %s", name)
+            results.append({"name": name, "copied": False, "error": str(exc)})
+
+    copied = sum(1 for r in results if r["copied"])
+    logger.info("[inbox] batch=%s copied %d/%d to %s", batch, copied, len(results), target_dir)
+    return {"batchId": batch, "processedDir": target_dir, "copied": copied, "results": results}
+
+
+class InboxJsonRequest(BaseModel):
+    batchId: str
+    folder: str = ""
+    # The exact JSON text ServiceNow attached to its CTS OCR Output row.
+    content: str
+
+
+@app.post("/inbox/save-json")
+def inbox_save_json(req: InboxJsonRequest, x_api_key: str | None = Header(default=None)):
+    """
+    Backup of the batch's OCR JSON, saved beside its processed cheques:
+    <processed-dir>/<batch folder>/<batchId>.json. The ServiceNow copy is
+    the primary; this one survives if the instance is unreachable.
+    """
+    _require_key(x_api_key)
+    if not INBOX_PROCESSED_DIR:
+        raise HTTPException(status_code=503, detail="ocr.inbox.processed-dir is not configured")
+    batch = _single_segment(req.batchId, "batchId", allow_empty=False)
+    folder = _single_segment(req.folder, "folder", allow_empty=True)
+
+    target_dir = os.path.join(INBOX_PROCESSED_DIR, folder or batch)
+    os.makedirs(target_dir, exist_ok=True)
+    target = os.path.join(target_dir, batch + ".json")
+    with open(target, "w", encoding="utf-8") as handle:
+        handle.write(req.content)
+
+    logger.info("[inbox] batch=%s JSON saved to %s", batch, target)
+    return {"batchId": batch, "path": target, "bytes": len(req.content.encode("utf-8"))}
+
 
 # ---------------------------------------------------------------------------
 # Direct execution
